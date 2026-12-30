@@ -1,18 +1,14 @@
 import Clutter from 'gi://Clutter';
-import Gio from 'gi://Gio';
-import GLib from 'gi://GLib';
 import Shell from 'gi://Shell';
 
+import * as AltTab from 'resource:///org/gnome/shell/ui/altTab.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-const TOUCHPAD_SCHEMA = 'org.gnome.desktop.peripherals.touchpad';
-
 const ORIENTATION_THRESHOLD = 12;
-const FIRST_STEP_THRESHOLD = 38;
-const FLICK_END_MIN_THRESHOLD = 22;
-const REPEAT_STEP_THRESHOLD = 95;
+const OPEN_THRESHOLD = 22;
+const STEP_THRESHOLD = 65;
 const WORKSPACE_FINGER_COUNT = 4;
-const TAB_FINGER_COUNT = 3;
+const APP_SWITCH_FINGER_COUNT = 3;
 
 const GestureState = {
     NONE: 0,
@@ -23,31 +19,22 @@ const GestureState = {
 
 /**
  * Manages touchpad multi-finger horizontal swipes via stage capture:
- * - Restricts horizontal workspace switching to 4+ fingers before SwipeTracker handles it.
- * - Uses 3-finger horizontal swipes to switch between tabs (Ctrl+Page_Down / Ctrl+Page_Up).
+ * - Restricts horizontal desktop/workspace switching to 4+ fingers.
+ * - Uses 3-finger horizontal swipes to open and scrub GNOME's app/window switcher.
  */
 export class TouchpadGesturesManager {
     constructor() {
-        this._touchpadSettings = null;
-        this._virtualKeyboard = null;
         this._capturedEventId = 0;
-        this._pendingIdleIds = new Set();
+        this._switcher = null;
+        this._switcherDestroyId = 0;
 
         this._state = GestureState.NONE;
         this._cumX = 0;
         this._cumY = 0;
         this._swipeDelta = 0;
-        this._hasStepped = false;
     }
 
     enable() {
-        const schema = Gio.SettingsSchemaSource.get_default().lookup(TOUCHPAD_SCHEMA, true);
-        if (schema)
-            this._touchpadSettings = Gio.Settings.new_full(schema, null, null);
-
-        const seat = global.stage.context.get_backend().get_default_seat();
-        this._virtualKeyboard = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
-
         this._capturedEventId = global.stage.connect(
             'captured-event',
             (_stage, event) => this._handleCapturedEvent(event)
@@ -66,17 +53,79 @@ export class TouchpadGesturesManager {
         }
     }
 
-    _resetState() {
+    _resetGesture() {
         this._state = GestureState.NONE;
         this._cumX = 0;
         this._cumY = 0;
         this._swipeDelta = 0;
-        this._hasStepped = false;
     }
 
-    _getOrientedDelta(rawDelta) {
-        const naturalScroll = this._touchpadSettings?.get_boolean('natural-scroll') ?? true;
-        return naturalScroll ? -rawDelta : rawDelta;
+    _detachSwitcher() {
+        const switcher = this._switcher;
+        if (!switcher)
+            return null;
+
+        if (this._switcherDestroyId) {
+            switcher.disconnect(this._switcherDestroyId);
+            this._switcherDestroyId = 0;
+        }
+        this._switcher = null;
+        return switcher;
+    }
+
+    _openSwitcher(backward) {
+        if (this._switcher)
+            return true;
+
+        let switcher = new AltTab.AppSwitcherPopup();
+        if (!switcher._items || switcher._items.length < 2) {
+            switcher.destroy();
+            switcher = new AltTab.WindowSwitcherPopup();
+        }
+
+        if (!switcher._items || switcher._items.length === 0) {
+            switcher.destroy();
+            return false;
+        }
+
+        const binding = backward ? 'switch-applications-backward' : 'switch-applications';
+        if (!switcher.show(backward, binding, 0)) {
+            switcher.destroy();
+            return false;
+        }
+
+        this._switcher = switcher;
+        this._switcherDestroyId = switcher.connect('destroy', () => {
+            this._switcherDestroyId = 0;
+            this._switcher = null;
+        });
+
+        switcher._showImmediately();
+        switcher._resetNoModsTimeout();
+        return true;
+    }
+
+    _selectSwitcherItem(switcher, index) {
+        if (switcher instanceof AltTab.AppSwitcherPopup)
+            switcher._select(index, null, true);
+        else
+            switcher._select(index);
+    }
+
+    _finishSwitcher(timestamp) {
+        const switcher = this._detachSwitcher();
+        if (!switcher)
+            return;
+
+        switcher._finish(timestamp || global.get_current_time());
+    }
+
+    _cancelSwitcher() {
+        const switcher = this._detachSwitcher();
+        if (!switcher)
+            return;
+
+        switcher.fadeAndDestroy();
     }
 
     _handleCapturedEvent(event) {
@@ -86,42 +135,46 @@ export class TouchpadGesturesManager {
         const fingerCount = event.get_touchpad_gesture_finger_count();
         const phase = event.get_gesture_phase();
 
-        // TouchpadSwipeGesture connects with .bind(this) before extensions load,
-        // so gating .enabled in captured-event is the reliable way to block 3-finger workspace swipes.
         this._syncWorkspaceSwipeEnabled(fingerCount >= WORKSPACE_FINGER_COUNT);
 
-        if (phase === Clutter.TouchpadGesturePhase.BEGIN)
-            this._resetState();
+        if (phase === Clutter.TouchpadGesturePhase.BEGIN) {
+            if (this._switcher)
+                this._cancelSwitcher();
+            this._resetGesture();
+        }
 
-        if (fingerCount !== TAB_FINGER_COUNT) {
+        if (fingerCount !== APP_SWITCH_FINGER_COUNT) {
             if (phase === Clutter.TouchpadGesturePhase.END ||
-                phase === Clutter.TouchpadGesturePhase.CANCEL)
-                this._resetState();
+                phase === Clutter.TouchpadGesturePhase.CANCEL) {
+                if (this._switcher)
+                    this._cancelSwitcher();
+                this._resetGesture();
+            }
             return Clutter.EVENT_PROPAGATE;
         }
 
-        if (Main.actionMode !== Shell.ActionMode.NORMAL)
+        if (!this._switcher && Main.actionMode !== Shell.ActionMode.NORMAL)
             return Clutter.EVENT_PROPAGATE;
 
         if (this._state === GestureState.IGNORED)
             return Clutter.EVENT_PROPAGATE;
 
-        if (phase === Clutter.TouchpadGesturePhase.END ||
-            phase === Clutter.TouchpadGesturePhase.CANCEL) {
+        if (phase === Clutter.TouchpadGesturePhase.END) {
             const wasHandling = this._state === GestureState.HANDLING;
-            const endDelta = this._getOrientedDelta(this._swipeDelta);
-            const shouldFlick =
-                wasHandling &&
-                phase === Clutter.TouchpadGesturePhase.END &&
-                !this._hasStepped &&
-                Math.abs(endDelta) >= FLICK_END_MIN_THRESHOLD;
+            if (!this._switcher && wasHandling && Math.abs(this._swipeDelta) >= OPEN_THRESHOLD)
+                this._openSwitcher(this._swipeDelta < 0);
 
-            if (shouldFlick) {
-                const timeUs = event.get_time_us?.() || GLib.get_monotonic_time();
-                this._queueTabSwitch(endDelta > 0, timeUs);
-            }
+            if (this._switcher)
+                this._finishSwitcher(event.get_time());
 
-            this._resetState();
+            this._resetGesture();
+            return wasHandling ? Clutter.EVENT_STOP : Clutter.EVENT_PROPAGATE;
+        }
+
+        if (phase === Clutter.TouchpadGesturePhase.CANCEL) {
+            const wasHandling = this._state === GestureState.HANDLING;
+            this._cancelSwitcher();
+            this._resetGesture();
             return wasHandling ? Clutter.EVENT_STOP : Clutter.EVENT_PROPAGATE;
         }
 
@@ -152,58 +205,35 @@ export class TouchpadGesturesManager {
             this._swipeDelta += dx;
         }
 
-        const orientedDelta = this._getOrientedDelta(this._swipeDelta);
-        const threshold = this._hasStepped ? REPEAT_STEP_THRESHOLD : FIRST_STEP_THRESHOLD;
-
-        if (Math.abs(orientedDelta) >= threshold) {
-            const timeUs = event.get_time_us?.() || GLib.get_monotonic_time();
-            this._queueTabSwitch(orientedDelta > 0, timeUs);
-            this._swipeDelta = 0;
-            this._hasStepped = true;
+        if (!this._switcher) {
+            if (Math.abs(this._swipeDelta) >= OPEN_THRESHOLD) {
+                const backward = this._swipeDelta < 0;
+                if (this._openSwitcher(backward))
+                    this._swipeDelta = 0;
+            }
+        } else {
+            this._switcher._resetNoModsTimeout();
+            while (Math.abs(this._swipeDelta) >= STEP_THRESHOLD) {
+                const stepRight = this._swipeDelta > 0;
+                const nextIdx = stepRight
+                    ? this._switcher._next()
+                    : this._switcher._previous();
+                this._selectSwitcherItem(this._switcher, nextIdx);
+                this._swipeDelta -= stepRight ? STEP_THRESHOLD : -STEP_THRESHOLD;
+            }
         }
 
         return Clutter.EVENT_STOP;
     }
 
-    _queueTabSwitch(nextTab, eventTimeUs) {
-        const id = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-            this._pendingIdleIds.delete(id);
-            if (!this._virtualKeyboard)
-                return GLib.SOURCE_REMOVE;
-
-            const ts = eventTimeUs || GLib.get_monotonic_time();
-            const keyval = nextTab ? Clutter.KEY_Page_Down : Clutter.KEY_Page_Up;
-
-            this._virtualKeyboard.notify_keyval(ts, Clutter.KEY_Control_L, Clutter.KeyState.PRESSED);
-            this._virtualKeyboard.notify_keyval(ts + 1, keyval, Clutter.KeyState.PRESSED);
-            this._virtualKeyboard.notify_keyval(ts + 2, keyval, Clutter.KeyState.RELEASED);
-            this._virtualKeyboard.notify_keyval(ts + 3, Clutter.KEY_Control_L, Clutter.KeyState.RELEASED);
-            return GLib.SOURCE_REMOVE;
-        });
-        this._pendingIdleIds.add(id);
-    }
-
     disable() {
-        this._resetState();
+        this._cancelSwitcher();
+        this._resetGesture();
         this._syncWorkspaceSwipeEnabled(true);
-
-        for (const id of this._pendingIdleIds)
-            GLib.Source.remove(id);
-        this._pendingIdleIds.clear();
 
         if (this._capturedEventId) {
             global.stage.disconnect(this._capturedEventId);
             this._capturedEventId = 0;
-        }
-
-        if (this._virtualKeyboard) {
-            this._virtualKeyboard.run_dispose();
-            this._virtualKeyboard = null;
-        }
-
-        if (this._touchpadSettings) {
-            this._touchpadSettings.run_dispose();
-            this._touchpadSettings = null;
         }
     }
 }
