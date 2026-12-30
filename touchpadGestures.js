@@ -1,12 +1,19 @@
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 
-import * as AltTab from 'resource:///org/gnome/shell/ui/altTab.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-const ORIENTATION_THRESHOLD = 12;
-const OPEN_THRESHOLD = 22;
-const STEP_THRESHOLD = 65;
+const TOUCHPAD_SCHEMA = 'org.gnome.desktop.peripherals.touchpad';
+
+const ORIENTATION_THRESHOLD = 10;
+const TRIGGER_THRESHOLD = 28;
+const FLICK_END_THRESHOLD = 18;
+const REPEAT_THRESHOLD = 85;
+const SWITCH_ANIM_MS = 150;
+const SLIDE_WIDTH_RATIO = 0.075;
+
 const WORKSPACE_FINGER_COUNT = 4;
 const APP_SWITCH_FINGER_COUNT = 3;
 
@@ -18,23 +25,86 @@ const GestureState = {
 };
 
 /**
+ * Collect switchable windows on the active workspace in stable app order.
+ * Prefers one most-recently-active window per distinct app when 2+ apps exist,
+ * falling back to all windows when only one app has multiple windows.
+ *
+ * @returns {Meta.Window[]}
+ */
+export function getSwitchableWindows() {
+    const activeWorkspace = global.workspace_manager.get_active_workspace();
+    const rawWindows = global.display.get_tab_list(Meta.TabList.NORMAL_ALL, activeWorkspace);
+
+    const uniqueWindows = [];
+    const seenWindows = new Set();
+    for (const raw of rawWindows) {
+        const win = raw.is_attached_dialog() ? raw.get_transient_for() : raw;
+        if (!win || win.skip_taskbar || seenWindows.has(win))
+            continue;
+        seenWindows.add(win);
+        uniqueWindows.push(win);
+    }
+
+    if (uniqueWindows.length < 2)
+        return uniqueWindows;
+
+    const tracker = Shell.WindowTracker.get_default();
+    const byApp = new Map();
+    const noAppWindows = [];
+
+    for (const win of uniqueWindows) {
+        const app = tracker.get_window_app(win);
+        if (!app) {
+            noAppWindows.push(win);
+            continue;
+        }
+        // rawWindows is MRU-ordered, so keeping the first per app picks its most recent window,
+        // while tracking minSeq gives a stable spatial left-to-right app order.
+        const existing = byApp.get(app);
+        const seq = win.get_stable_sequence();
+        if (!existing) {
+            byApp.set(app, {win, minSeq: seq});
+        } else if (seq < existing.minSeq) {
+            existing.minSeq = seq;
+        }
+    }
+
+    const appEntries = [...byApp.values()];
+    if (appEntries.length + noAppWindows.length >= 2) {
+        for (const win of noAppWindows)
+            appEntries.push({win, minSeq: win.get_stable_sequence()});
+        appEntries.sort((a, b) => a.minSeq - b.minSeq);
+        return appEntries.map(entry => entry.win);
+    }
+
+    return [...uniqueWindows].sort((a, b) => a.get_stable_sequence() - b.get_stable_sequence());
+}
+
+/**
  * Manages touchpad multi-finger horizontal swipes via stage capture:
  * - Restricts horizontal desktop/workspace switching to 4+ fingers.
- * - Uses 3-finger horizontal swipes to open and scrub GNOME's app/window switcher.
+ * - Uses 3-finger horizontal swipes to switch directly between apps with a fast slide animation.
  */
 export class TouchpadGesturesManager {
     constructor() {
+        this._touchpadSettings = null;
         this._capturedEventId = 0;
-        this._switcher = null;
-        this._switcherDestroyId = 0;
+
+        this._animatedActors = new Map();
+        this._clones = new Set();
 
         this._state = GestureState.NONE;
         this._cumX = 0;
         this._cumY = 0;
         this._swipeDelta = 0;
+        this._hasStepped = false;
     }
 
     enable() {
+        const schema = Gio.SettingsSchemaSource.get_default().lookup(TOUCHPAD_SCHEMA, true);
+        if (schema)
+            this._touchpadSettings = Gio.Settings.new_full(schema, null, null);
+
         this._capturedEventId = global.stage.connect(
             'captured-event',
             (_stage, event) => this._handleCapturedEvent(event)
@@ -58,74 +128,117 @@ export class TouchpadGesturesManager {
         this._cumX = 0;
         this._cumY = 0;
         this._swipeDelta = 0;
+        this._hasStepped = false;
     }
 
-    _detachSwitcher() {
-        const switcher = this._switcher;
-        if (!switcher)
-            return null;
-
-        if (this._switcherDestroyId) {
-            switcher.disconnect(this._switcherDestroyId);
-            this._switcherDestroyId = 0;
-        }
-        this._switcher = null;
-        return switcher;
+    _getOrientedDelta(rawDelta) {
+        const naturalScroll = this._touchpadSettings?.get_boolean('natural-scroll') ?? true;
+        return naturalScroll ? -rawDelta : rawDelta;
     }
 
-    _openSwitcher(backward) {
-        if (this._switcher)
-            return true;
-
-        let switcher = new AltTab.AppSwitcherPopup();
-        if (!switcher._items || switcher._items.length < 2) {
-            switcher.destroy();
-            switcher = new AltTab.WindowSwitcherPopup();
+    _cleanupAnimations() {
+        const actors = [...this._animatedActors.entries()];
+        this._animatedActors.clear();
+        for (const [actor, destroyId] of actors) {
+            actor.disconnect(destroyId);
+            actor.remove_all_transitions();
+            actor.translation_x = 0;
+            actor.opacity = 255;
         }
 
-        if (!switcher._items || switcher._items.length === 0) {
-            switcher.destroy();
-            return false;
+        const clones = [...this._clones];
+        this._clones.clear();
+        for (const clone of clones) {
+            clone.remove_all_transitions();
+            clone.destroy();
+        }
+    }
+
+    _switchApp(step, timestamp) {
+        const windows = getSwitchableWindows();
+        if (windows.length < 2)
+            return;
+
+        const focused = global.display.focus_window;
+        const tracker = Shell.WindowTracker.get_default();
+        const focusedApp = focused ? tracker.get_window_app(focused) : null;
+
+        let currentIdx = focused ? windows.indexOf(focused) : -1;
+        if (currentIdx === -1 && focusedApp) {
+            currentIdx = windows.findIndex(w => tracker.get_window_app(w) === focusedApp);
+        }
+        if (currentIdx === -1)
+            currentIdx = 0;
+
+        const targetIdx = (currentIdx + step + windows.length) % windows.length;
+        const targetWin = windows[targetIdx];
+        const fromWin = windows[currentIdx];
+
+        if (!targetWin || targetWin === fromWin)
+            return;
+
+        const fromActor = fromWin?.get_compositor_private() ?? null;
+        const wasMinimized = targetWin.minimized;
+
+        Main.activateWindow(targetWin, timestamp || global.get_current_time());
+
+        if (wasMinimized)
+            return;
+
+        const toActor = targetWin.get_compositor_private();
+        if (!toActor)
+            return;
+
+        this._cleanupAnimations();
+
+        const monitor = Main.layoutManager.monitors[targetWin.get_monitor()] ??
+            Main.layoutManager.primaryMonitor;
+        const slidePx = Math.round((monitor?.width ?? 1920) * SLIDE_WIDTH_RATIO);
+        const startX = step > 0 ? slidePx : -slidePx;
+
+        if (fromActor && fromActor !== toActor && fromActor.visible && global.window_group) {
+            const clone = new Clutter.Clone({
+                source: fromActor,
+                x: fromActor.x,
+                y: fromActor.y,
+            });
+            global.window_group.insert_child_below(clone, toActor);
+            this._clones.add(clone);
+
+            clone.ease({
+                translation_x: -Math.round(startX * 0.6),
+                opacity: 0,
+                duration: SWITCH_ANIM_MS,
+                mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+                onStopped: () => {
+                    if (this._clones.delete(clone))
+                        clone.destroy();
+                },
+            });
         }
 
-        const binding = backward ? 'switch-applications-backward' : 'switch-applications';
-        if (!switcher.show(backward, binding, 0)) {
-            switcher.destroy();
-            return false;
-        }
-
-        this._switcher = switcher;
-        this._switcherDestroyId = switcher.connect('destroy', () => {
-            this._switcherDestroyId = 0;
-            this._switcher = null;
+        const destroyId = toActor.connect('destroy', () => {
+            this._animatedActors.delete(toActor);
         });
+        this._animatedActors.set(toActor, destroyId);
 
-        switcher._showImmediately();
-        switcher._resetNoModsTimeout();
-        return true;
-    }
-
-    _selectSwitcherItem(switcher, index) {
-        if (switcher instanceof AltTab.AppSwitcherPopup)
-            switcher._select(index, null, true);
-        else
-            switcher._select(index);
-    }
-
-    _finishSwitcher(timestamp) {
-        const switcher = this._detachSwitcher();
-        if (!switcher)
-            return;
-
-        switcher._finish(timestamp || global.get_current_time());
-    }
-
-    _cancelSwitcher() {
-        const switcher = this._detachSwitcher();
-        if (!switcher)
-            return;
-
-        switcher.fadeAndDestroy();
+        toActor.translation_x = startX;
+        toActor.opacity = 185;
+        toActor.ease({
+            translation_x: 0,
+            opacity: 255,
+            duration: SWITCH_ANIM_MS,
+            mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+            onStopped: () => {
+                const id = this._animatedActors.get(toActor);
+                if (id !== undefined) {
+                    toActor.disconnect(id);
+                    this._animatedActors.delete(toActor);
+                    toActor.translation_x = 0;
+                    toActor.opacity = 255;
+                }
+            },
+        });
     }
 
     _handleCapturedEvent(event) {
@@ -137,43 +250,33 @@ export class TouchpadGesturesManager {
 
         this._syncWorkspaceSwipeEnabled(fingerCount >= WORKSPACE_FINGER_COUNT);
 
-        if (phase === Clutter.TouchpadGesturePhase.BEGIN) {
-            if (this._switcher)
-                this._cancelSwitcher();
+        if (phase === Clutter.TouchpadGesturePhase.BEGIN)
             this._resetGesture();
-        }
 
         if (fingerCount !== APP_SWITCH_FINGER_COUNT) {
             if (phase === Clutter.TouchpadGesturePhase.END ||
-                phase === Clutter.TouchpadGesturePhase.CANCEL) {
-                if (this._switcher)
-                    this._cancelSwitcher();
+                phase === Clutter.TouchpadGesturePhase.CANCEL)
                 this._resetGesture();
-            }
             return Clutter.EVENT_PROPAGATE;
         }
 
-        if (!this._switcher && Main.actionMode !== Shell.ActionMode.NORMAL)
+        if (Main.actionMode !== Shell.ActionMode.NORMAL)
             return Clutter.EVENT_PROPAGATE;
 
         if (this._state === GestureState.IGNORED)
             return Clutter.EVENT_PROPAGATE;
 
-        if (phase === Clutter.TouchpadGesturePhase.END) {
+        if (phase === Clutter.TouchpadGesturePhase.END ||
+            phase === Clutter.TouchpadGesturePhase.CANCEL) {
             const wasHandling = this._state === GestureState.HANDLING;
-            if (!this._switcher && wasHandling && Math.abs(this._swipeDelta) >= OPEN_THRESHOLD)
-                this._openSwitcher(this._swipeDelta < 0);
+            const endDelta = this._getOrientedDelta(this._swipeDelta);
 
-            if (this._switcher)
-                this._finishSwitcher(event.get_time());
+            if (wasHandling &&
+                phase === Clutter.TouchpadGesturePhase.END &&
+                !this._hasStepped &&
+                Math.abs(endDelta) >= FLICK_END_THRESHOLD)
+                this._switchApp(endDelta > 0 ? 1 : -1, event.get_time());
 
-            this._resetGesture();
-            return wasHandling ? Clutter.EVENT_STOP : Clutter.EVENT_PROPAGATE;
-        }
-
-        if (phase === Clutter.TouchpadGesturePhase.CANCEL) {
-            const wasHandling = this._state === GestureState.HANDLING;
-            this._cancelSwitcher();
             this._resetGesture();
             return wasHandling ? Clutter.EVENT_STOP : Clutter.EVENT_PROPAGATE;
         }
@@ -205,35 +308,31 @@ export class TouchpadGesturesManager {
             this._swipeDelta += dx;
         }
 
-        if (!this._switcher) {
-            if (Math.abs(this._swipeDelta) >= OPEN_THRESHOLD) {
-                const backward = this._swipeDelta < 0;
-                if (this._openSwitcher(backward))
-                    this._swipeDelta = 0;
-            }
-        } else {
-            this._switcher._resetNoModsTimeout();
-            while (Math.abs(this._swipeDelta) >= STEP_THRESHOLD) {
-                const stepRight = this._swipeDelta > 0;
-                const nextIdx = stepRight
-                    ? this._switcher._next()
-                    : this._switcher._previous();
-                this._selectSwitcherItem(this._switcher, nextIdx);
-                this._swipeDelta -= stepRight ? STEP_THRESHOLD : -STEP_THRESHOLD;
-            }
+        const orientedDelta = this._getOrientedDelta(this._swipeDelta);
+        const threshold = this._hasStepped ? REPEAT_THRESHOLD : TRIGGER_THRESHOLD;
+
+        if (Math.abs(orientedDelta) >= threshold) {
+            this._switchApp(orientedDelta > 0 ? 1 : -1, event.get_time());
+            this._swipeDelta = 0;
+            this._hasStepped = true;
         }
 
         return Clutter.EVENT_STOP;
     }
 
     disable() {
-        this._cancelSwitcher();
         this._resetGesture();
+        this._cleanupAnimations();
         this._syncWorkspaceSwipeEnabled(true);
 
         if (this._capturedEventId) {
             global.stage.disconnect(this._capturedEventId);
             this._capturedEventId = 0;
+        }
+
+        if (this._touchpadSettings) {
+            this._touchpadSettings.run_dispose();
+            this._touchpadSettings = null;
         }
     }
 }
