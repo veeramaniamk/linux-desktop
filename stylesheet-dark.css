@@ -1,0 +1,68 @@
+.net-speed-indicator {
+    padding: 0 2px;
+}
+
+.net-speed-box {
+    spacing: 0;
+    padding: 0 2px;
+}
+
+.net-speed-row {
+    spacing: 3px;
+}
+
+.net-speed-icon {
+    icon-size: 0.72em;
+    opacity: 0.85;
+}
+
+.net-speed-num-slot {
+    min-width: 2.0em;
+}
+
+.net-speed-unit-slot {
+    min-width: 1.9em;
+}
+
+.net-speed-value {
+    font-size: 0.72em;
+    font-feature-settings: "tnum";
+}
+
+.net-speed-unit {
+    font-size: 0.72em;
+    opacity: 0.85;
+}
+
+.ram-usage-indicator {
+    padding: 0 2px;
+}
+
+.ram-usage-box {
+    spacing: 3px;
+    padding: 0 4px;
+}
+
+.ram-usage-icon {
+    icon-size: 0.85em;
+}
+
+.ram-usage-label {
+    font-size: 0.76em;
+    font-feature-settings: "tnum";
+}
+
+.ram-state-free .ram-usage-icon,
+.ram-state-free .ram-usage-label {
+    color: #57e389;
+}
+
+.ram-state-normal .ram-usage-icon,
+.ram-state-normal .ram-usage-label {
+    color: #62a0ea;
+}
+
+.ram-state-high .ram-usage-icon,
+.ram-state-high .ram-usage-label {
+    color: #ff7b63;
+}
