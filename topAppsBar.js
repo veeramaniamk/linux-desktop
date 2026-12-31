@@ -893,7 +893,7 @@ class TopAppsBar extends PanelMenu.Button {
         }
 
         const pillWidth = btnA === btnB
-            ? ACTIVE_PILL_WIDTH
+            ? Math.round(ACTIVE_PILL_WIDTH + Math.round(ACTIVE_PILL_STRETCH_PX * 0.5) * Math.sin(Math.PI * frac))
             : Math.round(ACTIVE_PILL_WIDTH + ACTIVE_PILL_STRETCH_PX * Math.sin(Math.PI * frac));
 
         const slotA = btnA ? this._getButtonSlotBox(btnA) : null;

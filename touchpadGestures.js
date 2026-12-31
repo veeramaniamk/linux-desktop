@@ -200,10 +200,10 @@ export function computeAnimationDuration(progress, endProgress, velocity) {
 }
 
 /**
- * Collect switchable app entries (or window entries when only 1 app has multiple windows)
- * on the active workspace in stable spatial order.
+ * Collect switchable windows on the active workspace, grouped per app (ordered by each app's
+ * earliest window sequence) with windows inside each app ordered by stable sequence.
  *
- * @returns {{mode: 'app' | 'window', entries: Array<{app: ?Shell.App, focusWin: Meta.Window, minSeq: number}>}}
+ * @returns {{mode: 'window', entries: Array<{app: ?Shell.App, focusWin: Meta.Window, minSeq: number}>}}
  */
 export function getSwitchableEntries() {
     const activeWorkspace = global.workspace_manager.get_active_workspace();
@@ -228,36 +228,38 @@ export function getSwitchableEntries() {
 
     const tracker = Shell.WindowTracker.get_default();
     const byApp = new Map();
-    const noAppEntries = [];
+    const groups = [];
 
     for (const win of uniqueWindows) {
         const app = tracker.get_window_app(win);
         const seq = win.get_stable_sequence();
+        const entry = {app, focusWin: win, minSeq: seq};
+
         if (!app) {
-            noAppEntries.push({app: null, focusWin: win, minSeq: seq});
+            groups.push({minSeq: seq, items: [entry]});
             continue;
         }
-        // rawWindows is MRU-ordered, so keeping the first per app picks its most recent window,
-        // while minSeq gives a stable spatial left-to-right order across gestures.
-        const existing = byApp.get(app);
-        if (!existing)
-            byApp.set(app, {app, focusWin: win, minSeq: seq});
-        else if (seq < existing.minSeq)
-            existing.minSeq = seq;
+
+        let group = byApp.get(app);
+        if (!group) {
+            group = {minSeq: seq, items: []};
+            byApp.set(app, group);
+            groups.push(group);
+        } else if (seq < group.minSeq) {
+            group.minSeq = seq;
+        }
+        group.items.push(entry);
     }
 
-    const entries = [...byApp.values(), ...noAppEntries];
-    if (entries.length >= 2) {
-        entries.sort((a, b) => a.minSeq - b.minSeq);
-        return {mode: 'app', entries};
+    groups.sort((a, b) => a.minSeq - b.minSeq);
+
+    const entries = [];
+    for (const group of groups) {
+        group.items.sort((a, b) => a.minSeq - b.minSeq);
+        entries.push(...group.items);
     }
 
-    return {
-        mode: 'window',
-        entries: [...uniqueWindows]
-            .sort((a, b) => a.get_stable_sequence() - b.get_stable_sequence())
-            .map(w => ({app: null, focusWin: w, minSeq: w.get_stable_sequence()})),
-    };
+    return {mode: 'window', entries};
 }
 
 function windowIsOnMonitor(metaWin, monitor) {
@@ -268,7 +270,7 @@ function windowIsOnMonitor(metaWin, monitor) {
 
 const AppPage = GObject.registerClass(
 class AppPage extends Clutter.Actor {
-    _init(entry, mode, monitor) {
+    _init(entry, monitor) {
         super._init({
             width: monitor.width,
             height: monitor.height,
@@ -276,7 +278,6 @@ class AppPage extends Clutter.Actor {
         });
 
         this._entry = entry;
-        this._mode = mode;
         this._monitor = monitor;
         this._windowRecords = [];
 
@@ -292,17 +293,9 @@ class AppPage extends Clutter.Actor {
         this.connect('destroy', () => this._onDestroy());
     }
 
-    _belongsToPage(metaWin, tracker) {
+    _belongsToPage(metaWin) {
         const rootWin = metaWin.is_attached_dialog() ? metaWin.get_transient_for() : metaWin;
-        if (!rootWin || rootWin.skip_taskbar)
-            return false;
-
-        if (this._mode === 'app' && this._entry.app) {
-            return tracker.get_window_app(rootWin) === this._entry.app ||
-                tracker.get_window_app(metaWin) === this._entry.app;
-        }
-
-        return rootWin === this._entry.focusWin;
+        return Boolean(rootWin && !rootWin.skip_taskbar && rootWin === this._entry.focusWin);
     }
 
     _createClone(windowActor) {
@@ -326,7 +319,6 @@ class AppPage extends Clutter.Actor {
     }
 
     _populateClones() {
-        const tracker = Shell.WindowTracker.get_default();
         const actors = global.get_window_actors();
 
         for (const actor of actors) {
@@ -337,7 +329,7 @@ class AppPage extends Clutter.Actor {
                 continue;
 
             const isDesktop = win.get_window_type() === Meta.WindowType.DESKTOP;
-            if (isDesktop || this._belongsToPage(win, tracker))
+            if (isDesktop || this._belongsToPage(win))
                 this._createClone(actor);
         }
     }
@@ -365,7 +357,7 @@ const AppMonitorGroup = GObject.registerClass({
             -Infinity, Infinity, 0),
     },
 }, class AppMonitorGroup extends St.Widget {
-    _init(monitor, entries, mode, initialIdx) {
+    _init(monitor, entries, initialIdx) {
         super._init({
             clip_to_allocation: true,
             style_class: 'workspace-animation',
@@ -385,7 +377,7 @@ const AppMonitorGroup = GObject.registerClass({
         const isRtl = Clutter.get_default_text_direction() === Clutter.TextDirection.RTL;
         let x = 0;
         for (const entry of entries) {
-            const page = new AppPage(entry, mode, monitor);
+            const page = new AppPage(entry, monitor);
             this._pages.push(page);
             this._container.add_child(page);
             page.set_position(x, 0);
@@ -603,7 +595,7 @@ export class TouchpadGesturesManager {
             this._switchData.gestureActivated = false;
             this._switchData.targetEntry = null;
         } else {
-            const {mode, entries} = getSwitchableEntries();
+            const {entries} = getSwitchableEntries();
             if (entries.length < 2)
                 return false;
 
@@ -615,7 +607,7 @@ export class TouchpadGesturesManager {
             const currentMonitorIdx = global.display.get_current_monitor();
             const monitorGroups = [];
             for (const monitor of monitorsList) {
-                const group = new AppMonitorGroup(monitor, entries, mode, activeIdx);
+                const group = new AppMonitorGroup(monitor, entries, activeIdx);
                 Main.uiGroup.insert_child_above(group, global.window_group);
                 monitorGroups.push(group);
             }
