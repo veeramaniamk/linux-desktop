@@ -470,9 +470,21 @@ export class TouchpadGesturesManager {
         this._history = new EventHistory();
         this._switchData = null;
         this._grab = null;
+        this._onSwipeProgress = null;
+        this._onSwipeEnd = null;
 
         this._resetTouchpadState();
         this._resetTracking();
+    }
+
+    /**
+     * Registers optional UI sync hooks invoked while swiping across apps.
+     *
+     * @param {{onProgress?: Function, onEnd?: Function}} callbacks
+     */
+    setSwipeCallbacks({onProgress = null, onEnd = null} = {}) {
+        this._onSwipeProgress = onProgress;
+        this._onSwipeEnd = onEnd;
     }
 
     enable() {
@@ -492,6 +504,7 @@ export class TouchpadGesturesManager {
                 Main.activateWindow(switchData.targetEntry.focusWin, Clutter.get_current_event_time());
             }
             this._finishSwitch(switchData);
+            this._onSwipeEnd?.(null, -1, 120);
         });
 
         this._capturedEventId = global.stage.connect(
@@ -638,6 +651,7 @@ export class TouchpadGesturesManager {
         this._history.reset();
         this._history.append(time, 0);
 
+        this._onSwipeProgress?.(this._switchData.entries, this._progress);
         return true;
     }
 
@@ -656,6 +670,8 @@ export class TouchpadGesturesManager {
 
         for (const group of this._switchData.monitors)
             group.updateSwipeForMonitor(this._progress, this._switchData.baseMonitorGroup);
+
+        this._onSwipeProgress?.(this._switchData.entries, this._progress);
     }
 
     _endSwipe(time, cancelled) {
@@ -686,6 +702,8 @@ export class TouchpadGesturesManager {
         const targetIdx = clamp(Math.round(endProgress), 0, switchData.entries.length - 1);
         const targetEntry = switchData.entries[targetIdx];
         switchData.targetEntry = targetEntry;
+
+        this._onSwipeEnd?.(switchData.entries, targetIdx, duration);
 
         const endTime = Clutter.get_current_event_time();
         const orderedMonitors = [
@@ -794,6 +812,9 @@ export class TouchpadGesturesManager {
         this._resetTouchpadState();
         this._resetTracking();
         this._finishSwitch(this._switchData);
+        this._onSwipeEnd?.(null, -1, 0);
+        this._onSwipeProgress = null;
+        this._onSwipeEnd = null;
         this._syncWorkspaceSwipeEnabled(true);
 
         if (this._overviewShowingId) {

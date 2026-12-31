@@ -10,6 +10,7 @@ import {QuickMenuToggle, QuickToggle, SystemIndicator} from 'resource:///org/gno
 import {RamUsageIndicator} from './ramMonitor.js';
 import {NetSpeedIndicator} from './speedMonitor.js';
 import {readSysfsInt} from './sysfs.js';
+import {TopAppsBar} from './topAppsBar.js';
 import {TouchpadGesturesManager} from './touchpadGestures.js';
 
 const GSD_BUS_NAME = 'org.gnome.SettingsDaemon.Power';
@@ -684,6 +685,7 @@ export default class KeyboardLightStagesExtension extends Extension {
         this._indicator = null;
         this._ramIndicator = null;
         this._netSpeedIndicator = null;
+        this._topAppsBar = null;
         this._touchpadGestures = null;
         this._builtinItem = null;
         this._builtinVisibleId = 0;
@@ -759,7 +761,17 @@ export default class KeyboardLightStagesExtension extends Extension {
             });
         }
 
+        this._topAppsBar = new TopAppsBar();
+        const leftChildren = Main.panel._leftBox?.get_children?.() ?? [];
+        const activitiesIdx = leftChildren.indexOf(Main.panel.statusArea.activities?.container);
+        const topBarPos = activitiesIdx !== -1 ? activitiesIdx + 1 : 1;
+        Main.panel.addToStatusArea('top-pinned-apps', this._topAppsBar, topBarPos, 'left');
+
         this._touchpadGestures = new TouchpadGesturesManager();
+        this._touchpadGestures.setSwipeCallbacks({
+            onProgress: (entries, progress) => this._topAppsBar?.syncSwipeProgress(entries, progress),
+            onEnd: (entries, targetIdx, duration) => this._topAppsBar?.animateSwipeEnd(entries, targetIdx, duration),
+        });
         this._touchpadGestures.enable();
     }
 
@@ -807,6 +819,11 @@ export default class KeyboardLightStagesExtension extends Extension {
         if (this._touchpadGestures) {
             this._touchpadGestures.disable();
             this._touchpadGestures = null;
+        }
+
+        if (this._topAppsBar) {
+            this._topAppsBar.destroy();
+            this._topAppsBar = null;
         }
 
         if (this._ramIndicator) {

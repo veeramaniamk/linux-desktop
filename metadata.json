@@ -1,11 +1,11 @@
 {
   "uuid": "kbd-light-stages@veeramani.local",
   "name": "Keyboard Light, Fn Lock, Location, Net Speed, RAM & Touchpad",
-  "description": "Quick Settings toggles (Keyboard backlight stages 0/1/2, Fn Lock, Location), compact live RAM & network speed indicators, and 3-finger app / 4-finger desktop touchpad gestures.",
+  "description": "Quick Settings toggles (Keyboard backlight stages 0/1/2, Fn Lock, Location), compact top apps & disk bar, live RAM & network speed indicators, and 3-finger app / 4-finger desktop touchpad gestures.",
   "shell-version": [
     "48",
     "49",
     "50"
   ],
-  "version": 11
+  "version": 13
 }
